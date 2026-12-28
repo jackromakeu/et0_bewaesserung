@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import unicodedata
 
 import voluptuous as vol
@@ -16,8 +15,6 @@ from homeassistant.helpers import device_registry as dr
 
 from .const import DOMAIN
 from .coordinator import Et0Coordinator
-
-_LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = [
     Platform.SENSOR,
@@ -53,23 +50,11 @@ def _normalize(text: str) -> str:
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = Et0Coordinator(hass, entry)
     await coordinator.async_setup()
-    # BEWUSST async_refresh() statt async_config_entry_first_refresh():
-    # Letzteres wirft ConfigEntryNotReady, wenn der erste Lauf scheitert -
-    # dann wird die GESAMTE Integration nicht eingerichtet und alle
-    # Entitäten verschwinden. Das ist hier unangemessen, weil eine
-    # vorübergehend fehlende Eingangsquelle (z.B. der nachts nicht
-    # verfügbare PV-Ertragssensor) kein dauerhaftes Problem ist. Mit
-    # async_refresh() wird die Integration eingerichtet, die Entitäten
-    # existieren und melden sich als nicht verfügbar, bis der nächste
-    # Lauf durchkommt.
-    await coordinator.async_refresh()
-    if not coordinator.last_update_success:
-        _LOGGER.warning(
-            "Erste Berechnung beim Einrichten fehlgeschlagen (%s) - die "
-            "Integration wird trotzdem geladen, der nächste planmäßige oder "
-            "manuelle Lauf versucht es erneut",
-            coordinator.last_exception,
-        )
+    # BEWUSST kein async_config_entry_first_refresh(): Eine vorübergehend
+    # fehlende Quelle darf nicht die ganze Integration am Laden hindern.
+    # Angezeigt wird zuerst der gespeicherte Stand, gerechnet wird, sobald
+    # HA läuft und die Quellen liefern (siehe coordinator.async_start).
+    await coordinator.async_start()
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
 
@@ -92,6 +77,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator.main_device_id = main_device.id
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    coordinator.async_wait_for_sources()
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
 
     async def handle_recalculate(call: ServiceCall) -> None:

@@ -98,9 +98,9 @@ def entscheide_zonen(
         letzte_bewaesserung: {zone_id: {"timestamp": datetime|None,
             "amount_mm": float|None}} - bereits geparst, damit dieses Modul
             HA-frei bleibt
-        berechnung_fehlt: True, wenn die Anzeige aus dem Notbehelf stammt
-            (kein erfolgreicher Lauf) - dann ist jede Aussage über heute
-            geraten und die Zone bekommt UNBEKANNT statt einer falschen
+        berechnung_fehlt: True, wenn es seit dem Start keine Berechnung gibt
+            und der gespeicherte Stand zu alt ist - dann ist jede Aussage
+            über heute geraten und die Zone bekommt UNBEKANNT statt einer falschen
             Begründung
 
     Rückgabe:

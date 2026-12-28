@@ -2,6 +2,26 @@
 
 Alle nennenswerten Änderungen dieser Integration. Format lose angelehnt an [Keep a Changelog](https://keepachangelog.com/).
 
+## [2.2.2]
+
+### Fixed
+- **Fehlalarm nach Neustarts.** Die Integration rechnete beim Laden, also mitten im HA-Start. Template-Sensoren wie `sensor.regen_24h` stehen dann noch auf `unknown`, unabhängig von der Ladereihenfolge. Jeder Neustart zählte als Ausfall der Quelle, der dritte in Folge erzeugte eine Reparaturmeldung. Jetzt gilt zuerst der gespeicherte Stand; gerechnet wird, sobald HA läuft und alle Quellen liefern, spätestens nach 5 Minuten.
+- **Fehlende Vorhersage löschte den Regen- und Frost-Skip.** Ohne Vorhersage bleibt jetzt der gespeicherte Wert für den jeweiligen Tag stehen.
+- **Verpasster Tageswechsel** wird schon beim Start nachgeholt, auch wenn die Berechnung scheitert (nachts ohne PV-Ertrag). Er läuft außerdem vor der Skip-Ermittlung; bisher konnte er den frischen Skip für heute mit dem für morgen überschreiben.
+- `Regen erwartet` und die Prognose für heute wechseln jetzt um Mitternacht mit, nicht erst beim nächsten Tageslauf.
+- Nach `reset_deficit` ist die Zone sofort nicht mehr freigegeben, auch wenn die anschließende Neuberechnung scheitert.
+- Ein abgeschalteter Regen-Skip löscht einen noch gesetzten Skip.
+
+### Changed
+- **Nach einem Neustart darf nach dem gespeicherten Stand gegossen werden**, solange die letzte erfolgreiche Berechnung höchstens 26 h alt ist und von heute oder gestern stammt. Bisher blieb die Bewässerung bis zur nächsten Berechnung gesperrt.
+- Ausfälle der Regenmessung zählen nur noch im Tageslauf.
+- Neuer Befund `daily_run_failed`, wenn der Tageslauf nach allen Versuchen scheitert (nur bei aktiver Saison). Er ersetzt `persistent_fallback`: Ein Ersatzwert gilt höchstens 26 h, drei Tagesläufe in Folge damit waren nie möglich - die Meldung entstand nur durch Neustarts und manuelle Läufe.
+- „ET0 unplausibel niedrig" wird nur nach dem Tageslauf geprüft; tagsüber ist der PV-Ertrag noch unvollständig.
+- Der Befund `fallback_after_restart` entfällt.
+
+### Migration
+- Keine. Der Speicher wird unverändert übernommen, alte Fehlalarm-Zähler werden ignoriert.
+
 ## [2.2.1]
 
 ### Fixed
