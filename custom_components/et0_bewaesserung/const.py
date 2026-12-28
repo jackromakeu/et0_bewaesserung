@@ -98,6 +98,10 @@ DEFAULT_RAIN_EFFECTIVENESS = 1.0
 RETRY_DELAY_MINUTES = 10
 MAX_RETRIES = 3
 
+# So lange wartet die Integration nach dem HA-Start höchstens auf ihre
+# Eingangsquellen, bevor sie mit den verfügbaren Werten rechnet.
+START_WAIT_MINUTES = 5
+
 # --- TEMPORÄRER DIAGNOSE-MODUS ---
 # True: läuft stündlich zur konfigurierten Minute (statt nur 1x täglich).
 # War zur Fehlersuche bei den PV-Sensor-Ausfallzeiten aktiv, jetzt wieder

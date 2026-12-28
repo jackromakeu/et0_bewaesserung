@@ -5,10 +5,15 @@ from __future__ import annotations
 import logging
 from datetime import date, timedelta
 
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.event import async_track_time_change, async_call_later
+from homeassistant.helpers.event import (
+    async_call_later,
+    async_track_state_change_event,
+    async_track_time_change,
+)
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.helpers import issue_registry as ir
@@ -62,6 +67,7 @@ from .const import (
     MAX_RETRIES,
     DIAGNOSE_MODE,
     FALLBACK_MAX_AGE_HOURS,
+    START_WAIT_MINUTES,
     CONF_FROST_LOOKAHEAD_DAYS,
     DEFAULT_FROST_LOOKAHEAD_DAYS,
     CONF_FROST_THRESHOLD,
@@ -73,7 +79,7 @@ from .const import (
 )
 from .et0 import calculate_et0, calculate_etc
 from .entscheidung import entscheide_zonen
-from .health import evaluate_health
+from .health import MAX_HOURS_WITHOUT_CALC, evaluate_health
 from .saison import forecast_complete, in_spring_window
 
 _LOGGER = logging.getLogger(__name__)
@@ -130,11 +136,14 @@ class Et0Coordinator(DataUpdateCoordinator):
         self._unsub_rollover = None
         self._last_success: str | None = None
         self._last_day_gap: int = 1
-        self._fallback_streaks: dict[str, int] = {}
+        # Fehlertext, wenn der letzte TAGESLAUF nach allen Versuchen
+        # gescheitert ist. Bleibt bis zur nächsten erfolgreichen Berechnung.
+        self._daily_run_error: str | None = None
         # Konfigurierte Messquellen, die in Folge komplett ausgefallen sind
         # (kein Live-Wert UND kein brauchbarer Cache) und deshalb durch eine
-        # fachlich schlechtere Ersatzquelle vertreten werden. Bewusst getrennt
-        # von _fallback_streaks: dort ist der Messwert noch da, nur alt.
+        # fachlich schlechtere Ersatzquelle vertreten werden. Gezählt wird
+        # NUR im Tageslauf: Neustarts und manuelle Läufe sagen nichts
+        # darüber, wie lange eine Quelle schon ausfällt.
         # Form: {"niederschlag": {"count": 2, "entity_id": ..., "ersatz": ...}}
         self._source_degraded: dict[str, dict] = {}
         self._health: dict = {"status": "ok", "issues": []}
@@ -148,6 +157,16 @@ class Et0Coordinator(DataUpdateCoordinator):
         self._rain_skip_tomorrow: bool = False
         self._frost_skip_today: bool = False
         self._frost_skip_tomorrow: bool = False
+        # --- Startphase (siehe async_start) ---
+        # Solange True, ist noch keine Berechnung seit dem Laden versucht.
+        self._waiting_for_sources: bool = True
+        # Der Tageslauf fiel in die Startphase und wird danach nachgeholt.
+        self._daily_run_pending: bool = False
+        self._is_start_run: bool = False
+        self._is_daily_run: bool = False
+        self._unsub_started = None
+        self._unsub_sources = None
+        self._unsub_wait_timeout = None
 
     async def async_setup(self) -> None:
         """Lädt gespeicherte Werte und registriert den täglichen Trigger."""
@@ -159,7 +178,7 @@ class Et0Coordinator(DataUpdateCoordinator):
             }
             self._last_success = stored.get("last_success")
             self._last_day_gap = stored.get("last_day_gap", 1)
-            self._fallback_streaks = stored.get("fallback_streaks", {})
+            self._daily_run_error = stored.get("daily_run_error")
             self._source_degraded = stored.get("source_degraded", {})
             self._season_active = stored.get("season_active", True)
             self._equipment_stored = stored.get("equipment_stored", False)
@@ -244,67 +263,253 @@ class Et0Coordinator(DataUpdateCoordinator):
             # ET0-Werte neu zu berechnen
             if self.data:
                 new_data = dict(self.data)
-                new_data["season_et0_sum"] = round(
-                    self._season_et0_carry + self._today_et0, 2
+                # Die gestrige Prognose für "morgen" ist jetzt die für heute.
+                new_data["forecast_precip_today_mm"] = new_data.get(
+                    "forecast_precip_tomorrow_mm"
                 )
-                new_data["today_contribution_global"] = round(self._today_et0, 2)
-                new_data["current_day"] = self._current_day
-                zones = dict(new_data.get("zones", {}))
-                for idx, zdata in zones.items():
-                    carry = self._zone_carry.get(idx, 0.0)
-                    zd = dict(zdata)
-                    zd["deficit"] = round(carry, 2)
-                    zd["deficit_running"] = round(
-                        max(
-                            carry + self._zone_today.get(idx, 0.0),
-                            self._deficit_floor(idx),
-                        ),
-                        2,
-                    )
-                    zd["today_contribution_mm"] = round(
-                        self._zone_today.get(idx, 0.0), 2
-                    )
-                    # Regen-/Frost-Skip wurden im Rollover bereits von
-                    # "morgen" (gestern ermittelt) zu "heute" übernommen -
-                    # genau diese frischen Werte gelten jetzt, nicht die
-                    # gestrigen aus dem alten Zonen-Dict.
-                    zd["rain_skip"] = self._rain_skip_today
-                    zd["frost_skip"] = self._frost_skip_today
-                    # Gieß-Freigabe mit dem neuen carry neu bewerten
-                    for zone in self.get_zone_definitions():
-                        if zone["id"] != idx:
-                            continue
-                        min_ok, days_since = self._min_interval_status(
-                            idx, zone["min_days"]
-                        )
-                        min_def_ok = carry >= zone["min_deficit_mm"]
-                        allowed = (
-                            # Siehe _async_calculate: die Saison gehört in
-                            # diese Freigabe, nicht nur in die Bedingungen
-                            # der Automation.
-                            self._season_active
-                            and not self._rain_skip_today
-                            and not self._frost_skip_today
-                            and min_ok
-                            and min_def_ok
-                        )
-                        zd["min_interval_ok"] = min_ok
-                        zd["days_since_watered"] = days_since
-                        zd["min_deficit_ok"] = min_def_ok
-                        zd["watering_allowed"] = allowed
-                        eff = zone["irrigation_efficiency"]
-                        gross = max(carry, 0.0) / eff if eff > 0 else max(carry, 0.0)
-                        zd["gross_mm"] = round(gross, 2)
-                        zd["duration_min"] = (
-                            round(gross / zone["drip_rate"], 1)
-                            if allowed and zone["drip_rate"] > 0
-                            else 0.0
-                        )
-                    zones[idx] = zd
-                new_data["zones"] = zones
-                self.async_set_updated_data(self._apply_zone_decisions(new_data))
+                new_data["forecast_precip_tomorrow_mm"] = None
+                self.async_set_updated_data(self._apply_balance(new_data))
+
+    # ------------------------------------------------------------------
+    # Startphase
+    # ------------------------------------------------------------------
+    # Beim Laden der Integration ist HA mitten im Hochfahren. Template-
+    # Sensoren (z.B. sensor.regen_24h) stehen bis EVENT_HOMEASSISTANT_START
+    # auf "unknown", egal in welcher Reihenfolge die Integrationen laden -
+    # after_dependencies hilft dagegen nicht. Bis 2.2.1 wurde trotzdem sofort
+    # gerechnet: Warnungen im Log, Ersatzwerte in der Bilanz, und nach drei
+    # Neustarts eine Reparaturmeldung über eine völlig gesunde Quelle.
+    #
+    # Deshalb: gespeicherten Stand anzeigen, auf HA und die Quellen warten,
+    # dann genau einmal rechnen.
+
+    async def async_start(self) -> None:
+        """Stellt den gespeicherten Stand her - vor dem Laden der Plattformen.
+
+        Holt auch einen verpassten Tageswechsel nach. Das darf nicht an der
+        Berechnung hängen: Fehlt nachts der PV-Ertrag, scheitert sie, und die
+        Bewässerung am Morgen würde mit dem Defizit von vorgestern arbeiten.
+        """
+        if self._rollover_if_needed():
+            await self._persist()
+        self.async_set_updated_data(self._build_stored_result())
+
+        # Neuladen im laufenden Betrieb (z.B. nach einer Optionsänderung):
+        # Sind alle Quellen da, gibt es nichts abzuwarten.
+        if self.hass.state is CoreState.running and not self._missing_sources():
+            self._waiting_for_sources = False
+            await self._run_start_calculation()
+
+    @callback
+    def async_wait_for_sources(self) -> None:
+        """Startet das Warten auf die Quellen - nach dem Laden der Plattformen."""
+        if self._waiting_for_sources:
+            self._unsub_started = async_at_started(self.hass, self._handle_started)
+
+    @callback
+    def _handle_started(self, _hass: HomeAssistant) -> None:
+        # Einmal-Listener, ab hier von HA selbst entfernt.
+        self._unsub_started = None
+        self._unsub_sources = async_track_state_change_event(
+            self.hass, self._source_entities(), self._handle_source_change
+        )
+        self._unsub_wait_timeout = async_call_later(
+            self.hass, START_WAIT_MINUTES * 60, self._handle_wait_timeout
+        )
+        self._handle_source_change()
+
+    @callback
+    def _handle_source_change(self, _event=None) -> None:
+        if self._missing_sources():
+            return
+        self._stop_waiting()
+        self.hass.async_create_task(self._run_start_calculation())
+
+    @callback
+    def _handle_wait_timeout(self, _now) -> None:
+        """Wartezeit abgelaufen: mit dem rechnen, was da ist.
+
+        Der Listener auf die Quellen bleibt aktiv, damit einmal nachgerechnet
+        wird, sobald auch die letzte liefert.
+        """
+        self._unsub_wait_timeout = None
+        self._waiting_for_sources = False
+        _LOGGER.info(
+            "%s Minuten nach dem Start fehlen noch Quellen (%s) - rechne mit "
+            "den verfügbaren Werten",
+            START_WAIT_MINUTES,
+            ", ".join(self._missing_sources()),
+        )
+        self.hass.async_create_task(self._run_start_calculation())
+
+    @callback
+    def _stop_waiting(self) -> None:
+        self._waiting_for_sources = False
+        for name in ("_unsub_started", "_unsub_sources", "_unsub_wait_timeout"):
+            if unsub := getattr(self, name):
+                unsub()
+                setattr(self, name, None)
+
+    async def _run_start_calculation(self) -> None:
+        if self._daily_run_pending:
+            self._daily_run_pending = False
+            await self._run_scheduled_with_retry(attempt=1)
+            return
+        self._is_start_run = True
+        try:
+            await self.async_refresh()
+        finally:
+            self._is_start_run = False
+
+    def _source_entities(self) -> list[str]:
+        """Alle konfigurierten Eingangs-Entities."""
+        return [
+            entity_id
+            for key in (
+                CONF_TEMP_MAX_ENTITY,
+                CONF_TEMP_MIN_ENTITY,
+                CONF_HUMIDITY_MEAN_ENTITY,
+                CONF_WIND_MEAN_ENTITY,
+                CONF_PV_YIELD_ENTITY,
+                CONF_RAIN_SENSOR,
+                CONF_WEATHER_ENTITY,
+            )
+            if (entity_id := self._get_config(key))
+        ]
+
+    def _missing_sources(self) -> list[str]:
+        """Konfigurierte Quellen, die gerade keinen Wert liefern."""
+        missing = []
+        for entity_id in self._source_entities():
+            state = self.hass.states.get(entity_id)
+            if state is None or state.state in ("unknown", "unavailable"):
+                missing.append(entity_id)
+        return missing
+
+    # ------------------------------------------------------------------
+    # Bilanz -> Anzeige und Freigabe
+    # ------------------------------------------------------------------
+
+    def _stored_state_is_fresh(self) -> bool:
+        """Darf nach dem gespeicherten Stand gegossen werden?
+
+        Defizit und Skips sind persistiert und genau die Werte, mit denen
+        auch der normale Mitternachts-Rollover arbeitet. Älter als ein
+        Tageslauf dürfen sie aber nicht sein. Das Datum wird zusätzlich
+        geprüft, weil der Skip für "morgen" nur einen Tag weit reicht.
+        """
+        last = dt_util.parse_datetime(self._last_success or "")
+        if last is None:
+            return False
+        now = dt_util.now()
+        return (
+            now - last <= timedelta(hours=MAX_HOURS_WITHOUT_CALC)
+            and (now.date() - last.astimezone(now.tzinfo).date()).days <= 1
+        )
+
+    def _zone_balance(self, zone: dict, release: bool = True) -> dict:
+        """Defizit, Freigabe und Dauer einer Zone aus dem aktuellen Zustand.
+
+        EINZIGE Stelle, an der die Gieß-Freigabe entsteht - für Berechnung,
+        Rollover, Start und Rückmeldung nach dem Gießen.
+        release=False sperrt unabhängig von der Bilanz.
+        """
+        zid = zone["id"]
+        # Basis fürs Gießen = abgeschlossene Tage. Der laufende Tag ist erst
+        # am Abend vollständig und fließt beim Rollover ein.
+        carry = self._zone_carry.get(zid, 0.0)
+        today = self._zone_today.get(zid, 0.0)
+        min_interval_ok, days_since = self._min_interval_status(
+            zid, zone["min_days"]
+        )
+        min_deficit_ok = carry >= zone["min_deficit_mm"]
+        # Die Saison gehört in DIESE Freigabe, nicht nur in die Bedingungen
+        # der Dispatcher-Automation: Die Berechnung läuft während der Pause
+        # weiter, und ein automation.trigger ohne skip_condition würde einer
+        # Freigabe bei abgeschalteter Saison folgen.
+        allowed = (
+            release
+            and self._season_active
+            and not self._rain_skip_today
+            and not self._frost_skip_today
+            and min_interval_ok
+            and min_deficit_ok
+        )
+        # Auszubringende BRUTTO-Menge: Ein Teil erreicht die Wurzelzone nie
+        # (Windabdrift, Verdunstung, ungleiche Verteilung). Um X mm zu
+        # decken, muss X / Wirkungsgrad ausgebracht werden.
+        efficiency = zone["irrigation_efficiency"]
+        gross_mm = max(carry, 0.0) / (efficiency if efficiency > 0 else 1.0)
+        watered = self._last_watered.get(zid, {})
+        return {
+            "name": zone["name"],
+            "deficit": round(carry, 2),
+            "gross_mm": round(gross_mm, 2),
+            "deficit_running": round(
+                max(carry + today, self._deficit_floor(zid)), 2
+            ),
+            "today_contribution_mm": round(today, 2),
+            "duration_min": (
+                round(gross_mm / zone["drip_rate"], 1)
+                if allowed and zone["drip_rate"] > 0
+                else 0.0
+            ),
+            "rain_skip": self._rain_skip_today,
+            "frost_skip": self._frost_skip_today,
+            "min_interval_ok": min_interval_ok,
+            "days_since_watered": days_since,
+            "min_deficit_ok": min_deficit_ok,
+            "watering_allowed": allowed,
+            "last_watered_timestamp": watered.get("timestamp"),
+            "last_watered_amount_mm": watered.get("amount_mm"),
+        }
+
+    def _apply_balance(self, data: dict) -> dict:
+        """Zieht Bilanz, Saison und Skips in ein vorhandenes Ergebnis nach.
+
+        Für alle Änderungen OHNE neue Berechnung. Wichtig, weil eine
+        Neuberechnung scheitern kann (nachts fehlt der PV-Ertrag): Ohne
+        diesen Schritt stünde eine gerade gegossene Zone weiter auf
+        "erlaubt".
+        """
+        from_store = data.get("et0") is None
+        release = not from_store or self._stored_state_is_fresh()
+        data.update(
+            {
+                "season_et0_sum": round(
+                    self._season_et0_carry + self._today_et0, 2
+                ),
+                "today_contribution_global": round(self._today_et0, 2),
+                "current_day": self._current_day,
+                "rain_expected": self._rain_skip_today,
+                "frost_imminent": self._frost_skip_today,
+                "rain_skip_tomorrow": self._rain_skip_tomorrow,
+                "frost_skip_tomorrow": self._frost_skip_tomorrow,
+                "season_active": self._season_active,
+                "equipment_stored": self._equipment_stored,
+                "frost_warning_active": self._frost_warning_active,
+                "spring_ready_active": self._spring_ready_active,
+                "release_possible": release,
+            }
+        )
+        old_zones = data.get("zones") or {}
+        data["zones"] = {
+            zone["id"]: {
+                "etc": None,
+                **old_zones.get(zone["id"], {}),
+                **self._zone_balance(zone, release),
+            }
+            for zone in self.get_zone_definitions()
+        }
+        return self._apply_zone_decisions(data)
+
+    @callback
+    def _publish_balance(self) -> None:
+        if self.data:
+            self.async_set_updated_data(self._apply_balance(dict(self.data)))
 
     def async_unload(self) -> None:
+        self._stop_waiting()
         if self._unsub_time:
             self._unsub_time()
         if self._unsub_retry:
@@ -314,6 +519,11 @@ class Et0Coordinator(DataUpdateCoordinator):
 
     @callback
     def _handle_scheduled_update(self, now) -> None:
+        if self._waiting_for_sources:
+            # HA fährt gerade hoch - der Tageslauf folgt, sobald die Quellen
+            # da sind, statt mit Ersatzwerten einen Ausfall zu zählen.
+            self._daily_run_pending = True
+            return
         self.hass.async_create_task(self._run_scheduled_with_retry(attempt=1))
 
     async def _run_scheduled_with_retry(self, attempt: int) -> None:
@@ -323,7 +533,11 @@ class Et0Coordinator(DataUpdateCoordinator):
         dazu führen, dass eine Quelle kurzzeitig 'unavailable' ist, die Berechnung
         fehlschlägt und der ganze Tag stillschweigend ausgelassen wird.
         """
-        await self.async_refresh()
+        self._is_daily_run = True
+        try:
+            await self.async_refresh()
+        finally:
+            self._is_daily_run = False
         if self.last_update_success:
             _LOGGER.info(
                 "Planmäßige ET0-Berechnung erfolgreich (Versuch %s) - "
@@ -341,6 +555,12 @@ class Et0Coordinator(DataUpdateCoordinator):
                 attempt,
                 self.last_exception,
             )
+            self._daily_run_error = str(self.last_exception)
+            await self._persist()
+            if self.data:
+                data = dict(self.data)
+                self._evaluate_health(data)
+                self.async_set_updated_data(data)
             return
 
         _LOGGER.warning(
@@ -383,7 +603,7 @@ class Et0Coordinator(DataUpdateCoordinator):
                 "last_watered": self._last_watered,
                 "last_success": self._last_success,
                 "last_day_gap": self._last_day_gap,
-                "fallback_streaks": self._fallback_streaks,
+                "daily_run_error": self._daily_run_error,
                 "source_degraded": self._source_degraded,
                 "season_active": self._season_active,
                 "equipment_stored": self._equipment_stored,
@@ -455,6 +675,11 @@ class Et0Coordinator(DataUpdateCoordinator):
             # oder abends gießt. Automationen fragen ausschließlich "heute" ab.
             self._rain_skip_today = self._rain_skip_tomorrow
             self._frost_skip_today = self._frost_skip_tomorrow
+            # Für den neuen "morgen" ist noch nichts ermittelt. Ohne das
+            # Zurücksetzen würde der alte Wert bei ausbleibender Vorhersage
+            # einen Tag zu weit wandern.
+            self._rain_skip_tomorrow = False
+            self._frost_skip_tomorrow = False
 
         self._today_et0 = 0.0
         self._zone_today = {}
@@ -551,6 +776,7 @@ class Et0Coordinator(DataUpdateCoordinator):
             raise ValueError(f"Unbekannter Betriebswert: {key}")
         self._zone_runtime.setdefault(zone_id, {})[key] = float(value)
         await self._persist()
+        self._publish_balance()
         await self.async_request_refresh()
 
     def get_zone_runtime(self, zone_id: str, key: str):
@@ -597,7 +823,7 @@ class Et0Coordinator(DataUpdateCoordinator):
         """Ergänzt ein Ergebnis-Dict um die Zonenentscheidungen.
 
         Wird aus allen drei Wegen aufgerufen, auf denen sich coordinator.data
-        ändern kann - Tageslauf, Mitternachts-Rollover und Notbehelf -, damit
+        ändern kann - Berechnung, Rollover/Rückmeldung und Start -, damit
         die Prioritätskette an genau einer Stelle steht und alle drei Wege
         garantiert dieselbe Aussage liefern.
         """
@@ -605,10 +831,11 @@ class Et0Coordinator(DataUpdateCoordinator):
             now=dt_util.now(),
             season_active=bool(data.get("season_active", True)),
             equipment_stored=bool(data.get("equipment_stored", False)),
-            # et0 ist im Notbehelf None - dann ist jede Aussage über heute
-            # geraten, und die Zone bekommt UNBEKANNT statt einer Begründung,
-            # die plausibel aussieht und falsch ist.
-            berechnung_fehlt=data.get("et0") is None,
+            # Ohne Berechnung seit dem Start UND ohne ausreichend frischen
+            # gespeicherten Stand ist jede Aussage über heute geraten: Die
+            # Zone bekommt UNBEKANNT statt einer plausibel klingenden,
+            # falschen Begründung.
+            berechnung_fehlt=not data.get("release_possible", True),
             regen_prognose_mm=data.get("forecast_precip_today_mm"),
             zonen=data.get("zones") or {},
             zonen_config=self._zonen_config(),
@@ -668,6 +895,10 @@ class Et0Coordinator(DataUpdateCoordinator):
             }
             return value
 
+        # Kurz nach dem Start sind fehlende Quellen erwartbar (nachts z.B. der
+        # PV-Ertrag) - dann nur informieren, nicht warnen.
+        level = logging.INFO if self._is_start_run else logging.WARNING
+
         # --- Live-Wert nicht nutzbar -> Fallback auf letzten bekannten Wert ---
         cached = self._last_known_values.get(entity_id)
         if cached:
@@ -682,7 +913,8 @@ class Et0Coordinator(DataUpdateCoordinator):
 
                 if fallback_ok:
                     self._fallback_used_this_run.add(entity_id)
-                    _LOGGER.warning(
+                    _LOGGER.log(
+                        level,
                         "Entity %s aktuell nicht nutzbar (%s) - verwende letzten "
                         "bekannten Wert %.3f von %s (Alter: %.1fh)",
                         entity_id,
@@ -693,7 +925,8 @@ class Et0Coordinator(DataUpdateCoordinator):
                     )
                     return cached["value"]
                 if daily_reset and not same_day:
-                    _LOGGER.warning(
+                    _LOGGER.log(
+                        level,
                         "Diagnose: %s nicht nutzbar (%s) - Fallback-Wert stammt "
                         "von gestern (Tages-Zähler, %s) und wird NICHT verwendet",
                         entity_id,
@@ -702,7 +935,8 @@ class Et0Coordinator(DataUpdateCoordinator):
                     )
 
         # Kein brauchbarer Fallback vorhanden -> wie bisher fehlschlagen
-        _LOGGER.warning(
+        _LOGGER.log(
+            level,
             "Diagnose: %s nicht nutzbar (%s) und kein aktueller Fallback-Wert "
             "vorhanden (Prüfzeitpunkt=%s)",
             entity_id,
@@ -716,15 +950,16 @@ class Et0Coordinator(DataUpdateCoordinator):
 
     async def _get_forecast_precipitation(
         self, weather_entity: str, target_date: date
-    ) -> float:
+    ) -> float | None:
         """Vorhergesagter/prognostizierter Tagesniederschlag (mm) für target_date.
 
         Wird für zwei Zwecke genutzt:
         - target_date = morgen  -> Regen-Skip (soll morgen gegossen werden?)
         - target_date = heute   -> Niederschlagsabzug in der Tagesbilanz
 
-        Gibt 0.0 zurück, wenn die Abfrage fehlschlägt - die Regen-Logik ist
-        ein "nice to have" und darf den ET0-Lauf nie zum Absturz bringen.
+        Gibt None zurück, wenn die Abfrage fehlschlägt oder der Tag nicht
+        enthalten ist. None heißt "unbekannt", nicht "trocken" - der ET0-Lauf
+        darf daran nie scheitern, aber auch keinen Skip löschen.
         """
         try:
             response = await self.hass.services.async_call(
@@ -737,16 +972,16 @@ class Et0Coordinator(DataUpdateCoordinator):
             )
         except Exception as err:  # noqa: BLE001 - bewusst breit, siehe Docstring
             _LOGGER.warning("Regenvorhersage konnte nicht abgerufen werden: %s", err)
-            return 0.0
+            return None
 
         forecasts = (response or {}).get(weather_entity, {}).get("forecast", [])
         target_iso = target_date.isoformat()
 
-        total = 0.0
+        total: float | None = None
         for entry in forecasts:
             entry_date = str(entry.get("datetime", ""))[:10]
             if entry_date == target_iso:
-                total += float(entry.get("precipitation") or 0.0)
+                total = (total or 0.0) + float(entry.get("precipitation") or 0.0)
         return total
 
     async def _get_forecast_min_temp_for(
@@ -823,117 +1058,75 @@ class Et0Coordinator(DataUpdateCoordinator):
         Entitäten verschwinden nicht, und beim nächsten Lauf wird es erneut
         versucht.
 
-        LÜCKE, die dieser Wrapper zusätzlich schließt: "Zuletzt erfolgreich
-        berechnete Werte" (self.data) liegen nur im Arbeitsspeicher, nicht
-        auf der Festplatte - nach einem Neustart ist self.data zwingend
-        None, bis die erste Berechnung durchläuft. Trifft ausgerechnet der
-        allererste Versuch nach dem Neustart eine nicht verfügbare Quelle
-        (der PV-Ertragssensor ist nachts regelmäßig leer), blieb self.data
-        leer und ALLE Entitäten zeigten "nicht verfügbar" - obwohl wir den
-        Bilanz-Zustand längst aus dem eigenen Store kennen. Deshalb: schlägt
-        die Berechnung fehl UND es gab seit dem Neustart noch keinen
-        erfolgreichen Lauf, wird ein Notbehelf aus dem persistierten
-        Zustand zurückgegeben statt UpdateFailed zu werfen.
+        Ausnahme ist die Berechnung nach dem Start: Dass sie scheitert, ist
+        nachts der Normalfall (kein PV-Ertrag). Der gespeicherte Stand steht
+        dann bereits in self.data und bleibt gültig - kein Fehler, nur die
+        Gesundheitsprüfung wird jetzt scharf geschaltet.
         """
         try:
             return await self._async_calculate()
         except UpdateFailed:
             raise
         except HomeAssistantError as err:
-            if self.data is None:
-                _LOGGER.warning(
-                    "Erste Berechnung nach Neustart fehlgeschlagen (%s) - "
-                    "verwende den zuletzt gespeicherten Stand als Notbehelf",
+            if self._is_start_run and self.data and self.data.get("et0") is None:
+                _LOGGER.info(
+                    "Berechnung nach dem Start noch nicht möglich (%s) - es "
+                    "gilt weiter der gespeicherte Stand",
                     err,
                 )
-                fallback = self._build_fallback_result()
-                self._health = {
-                    "status": fallback["health_status"],
-                    "issues": fallback["health_issues"],
-                }
-                self._sync_repair_issues()
-                return fallback
+                return self._build_stored_result()
             raise UpdateFailed(str(err)) from err
 
-    def _build_fallback_result(self) -> dict:
-        """Notbehelf-Ergebnis rein aus dem persistierten Zustand.
+    def _build_stored_result(self) -> dict:
+        """Ergebnis rein aus dem persistierten Zustand, ohne Berechnung.
 
-        Enthält bewusst NICHT die tagesaktuellen Größen (ET0, Rs, Niederschlag
-        heute) - die kennen wir ohne erfolgreiche Berechnung schlicht nicht.
-        Was wir aber kennen, weil wir es selbst persistieren, ist die Bilanz
-        (carry) jeder Zone sowie Saison-/Frost-/Equipment-Status. Damit
-        bleiben zumindest die für die Gieß-Entscheidung wichtigen Sensoren
-        korrekt und die Entitäten verfügbar, statt komplett zu verschwinden.
+        Tagesaktuelle Größen (ET0, Rs, Niederschlag) bleiben leer - die
+        kennen wir ohne Berechnung nicht. Bilanz, Skips und Saison dagegen
+        stammen aus dem eigenen Store und sind so gut wie nach dem
+        Mitternachts-Rollover. Gegossen werden darf danach nur, solange die
+        letzte Berechnung frisch ist (siehe _stored_state_is_fresh).
         """
-        zones_data: dict[str, dict] = {}
-        for zone in self.get_zone_definitions():
-            zid = zone["id"]
-            carry = self._zone_carry.get(zid, 0.0)
-            watered_info = self._last_watered.get(zid, {})
-            zones_data[zid] = {
-                "name": zone["name"],
-                "etc": None,
-                "deficit": round(carry, 2),
-                "deficit_running": round(carry, 2),
-                "today_contribution_mm": None,
-                "gross_mm": None,
-                "duration_min": 0.0,
-                "rain_skip": self._rain_skip_today,
-                "frost_skip": self._frost_skip_today,
-                "min_interval_ok": True,
-                "days_since_watered": None,
-                "min_deficit_ok": False,
-                # Bewusst KEINE Bewässerung freigeben, solange die aktuellen
-                # Eingangsdaten unbekannt sind - im Zweifel nichts gießen
-                # statt auf Basis eines Notbehelfs zu handeln.
-                "watering_allowed": False,
-                "last_watered_timestamp": watered_info.get("timestamp"),
-                "last_watered_amount_mm": watered_info.get("amount_mm"),
+        data = self._apply_balance(
+            {
+                "et0": None,
+                "rs": None,
+                "rs_poa": None,
+                "transposition_factor": None,
+                "rn": None,
+                "tmean": None,
+                "u2": None,
+                "precipitation": None,
+                "precipitation_raw": None,
+                "precipitation_source": "keine",
+                "forecast_precip_mm": None,
+                "forecast_precip_today_mm": None,
+                "forecast_precip_tomorrow_mm": None,
+                "fallback_used": [],
             }
+        )
+        self._evaluate_health(data)
+        return data
 
-        return self._apply_zone_decisions({
-            "et0": None,
-            "rs": None,
-            "rs_poa": None,
-            "transposition_factor": None,
-            "rn": None,
-            "tmean": None,
-            "u2": None,
-            "deficit": None,
-            "precipitation": None,
-            "precipitation_raw": None,
-            "precipitation_source": "keine",
-            "rain_expected": self._rain_skip_today,
-            "frost_imminent": self._frost_skip_today,
-            "forecast_precip_mm": None,
-            "rain_skip_tomorrow": self._rain_skip_tomorrow,
-            "frost_skip_tomorrow": self._frost_skip_tomorrow,
-            "forecast_precip_today_mm": None,
-            "forecast_precip_tomorrow_mm": None,
-            "zones": zones_data,
-            "fallback_used": [],
-            "season_active": self._season_active,
-            "equipment_stored": self._equipment_stored,
-            "frost_warning_active": self._frost_warning_active,
-            "spring_ready_active": self._spring_ready_active,
-            "season_et0_sum": round(
-                self._season_et0_carry + self._today_et0, 2
-            ),
-            "today_contribution_global": None,
-            "current_day": self._current_day,
-            "health_status": "warnung",
-            "health_issues": [
-                {
-                    "code": "fallback_after_restart",
-                    "severity": "warnung",
-                    "message": (
-                        "Seit dem letzten Neustart noch keine erfolgreiche "
-                        "Berechnung - Anzeige basiert auf dem zuletzt "
-                        "gespeicherten Stand."
-                    ),
-                }
-            ],
-        })
+    def _evaluate_health(self, data: dict) -> None:
+        """Bewertet den Systemzustand und trägt ihn in das Ergebnis ein."""
+        health = evaluate_health(
+            now=dt_util.now(),
+            last_success=dt_util.parse_datetime(self._last_success or ""),
+            current_day=self._current_day,
+            day_gap=self._last_day_gap,
+            et0=data.get("et0"),
+            calc_date=date.today(),
+            season_active=self._season_active,
+            degraded_sources=self._source_degraded,
+            daily_run=self._is_daily_run,
+            daily_run_error=self._daily_run_error,
+            starting=self._waiting_for_sources,
+        )
+        self._health = health
+        data["health_status"] = health["status"]
+        data["health_issues"] = health["issues"]
+        data["degraded_sources"] = sorted(self._source_degraded)
+        self._sync_repair_issues()
 
     async def _async_calculate(self) -> dict:
         self._fallback_used_this_run = set()
@@ -996,6 +1189,10 @@ class Et0Coordinator(DataUpdateCoordinator):
             self._get_config(CONF_RAIN_EFFECTIVENESS, DEFAULT_RAIN_EFFECTIVENESS)
         )
 
+        # Verpassten Tageswechsel nachholen, BEVOR die Skips neu ermittelt
+        # werden - der Rollover überschreibt "heute" mit dem alten "morgen".
+        self._rollover_if_needed()
+
         precipitation_raw = 0.0
         precipitation_source = "keine"
         # True nur, wenn eine Messquelle KONFIGURIERT ist und komplett
@@ -1024,10 +1221,12 @@ class Et0Coordinator(DataUpdateCoordinator):
                     err,
                 )
         if precipitation_source == "keine" and weather_entity:
-            precipitation_raw = await self._get_forecast_precipitation(
+            forecast_mm = await self._get_forecast_precipitation(
                 weather_entity, date.today()
             )
-            precipitation_source = "prognose"
+            if forecast_mm is not None:
+                precipitation_raw = forecast_mm
+                precipitation_source = "prognose"
 
         # Wirksamkeitsfaktor: nicht jeder mm Regen erreicht die Wurzelzone
         # (Oberflächenabfluss bei Starkregen).
@@ -1045,20 +1244,28 @@ class Et0Coordinator(DataUpdateCoordinator):
         rain_skip_threshold = float(
             self._get_config(CONF_RAIN_SKIP_THRESHOLD, DEFAULT_RAIN_SKIP_THRESHOLD)
         )
-        forecast_precip_today_mm = 0.0
-        forecast_precip_tomorrow_mm = 0.0
-        if rain_skip_enabled and weather_entity:
+        # Ohne Vorhersage bleibt der gespeicherte Skip stehen: Er gilt für
+        # genau diesen Tag, und "unbekannt" ist kein Grund, ihn aufzuheben.
+        forecast_precip_today_mm: float | None = None
+        forecast_precip_tomorrow_mm: float | None = None
+        if not rain_skip_enabled:
+            self._rain_skip_today = False
+            self._rain_skip_tomorrow = False
+        elif weather_entity:
             forecast_precip_today_mm = await self._get_forecast_precipitation(
                 weather_entity, date.today()
             )
             forecast_precip_tomorrow_mm = await self._get_forecast_precipitation(
                 weather_entity, date.today() + timedelta(days=1)
             )
-            self._rain_skip_today = forecast_precip_today_mm >= rain_skip_threshold
-            self._rain_skip_tomorrow = (
-                forecast_precip_tomorrow_mm >= rain_skip_threshold
-            )
-        rain_expected = self._rain_skip_today
+            if forecast_precip_today_mm is not None:
+                self._rain_skip_today = (
+                    forecast_precip_today_mm >= rain_skip_threshold
+                )
+            if forecast_precip_tomorrow_mm is not None:
+                self._rain_skip_tomorrow = (
+                    forecast_precip_tomorrow_mm >= rain_skip_threshold
+                )
 
         # --- Frost-/Frühjahrs-Erkennung (unabhängig von der Tages-Sperre,
         #     läuft bei jedem Lauf, damit die Warnung so früh wie möglich
@@ -1104,13 +1311,10 @@ class Et0Coordinator(DataUpdateCoordinator):
             temp_tomorrow = await self._get_forecast_min_temp_for(
                 weather_entity, date.today() + timedelta(days=1)
             )
-            self._frost_skip_today = (
-                temp_today is not None and temp_today <= frost_threshold
-            )
-            self._frost_skip_tomorrow = (
-                temp_tomorrow is not None and temp_tomorrow <= frost_threshold
-            )
-        frost_imminent = self._frost_skip_today
+            if temp_today is not None:
+                self._frost_skip_today = temp_today <= frost_threshold
+            if temp_tomorrow is not None:
+                self._frost_skip_tomorrow = temp_tomorrow <= frost_threshold
 
         if not frost_forecast_valid and weather_entity:
             _LOGGER.warning(
@@ -1163,127 +1367,39 @@ class Et0Coordinator(DataUpdateCoordinator):
                 )
             self._spring_ready_active = True
 
-        # --- Rollover prüfen (holt einen verpassten Tageswechsel nach) ---
-        self._rollover_if_needed()
-
         # --- IDEMPOTENTE Berechnung: "today" wird ÜBERSCHRIEBEN, nie addiert.
         #     Dadurch ist beliebig häufiges Neuberechnen am selben Tag
         #     unschädlich - eine Tages-Sperre ist nicht mehr nötig. ---
         self._today_et0 = result["et0"]
 
-        zones_data: dict[int, dict] = {}
+        etc_by_zone: dict[str, dict] = {}
         for zone in self.get_zone_definitions():
-            idx = zone["id"]
             etc = calculate_etc(result["et0"], zone["kc"])
-            self._zone_today[idx] = etc - precipitation
+            self._zone_today[zone["id"]] = etc - precipitation
+            etc_by_zone[zone["id"]] = {"etc": etc}
 
-            carry = self._zone_carry.get(idx, 0.0)
-            # Basis fürs Gießen = abgeschlossene Tage. Der laufende Tag ist
-            # erst am Abend vollständig und fließt beim Rollover ein.
-            deficit_for_watering = carry
-            deficit_running = max(
-                carry + self._zone_today[idx], self._deficit_floor(idx)
-            )
+        def _mm(value: float | None) -> float | None:
+            return None if value is None else round(value, 1)
 
-            min_interval_ok, days_since_watered = self._min_interval_status(
-                idx, zone["min_days"]
-            )
-            min_deficit_ok = deficit_for_watering >= zone["min_deficit_mm"]
-            # Die Saison gehört in DIESE Freigabe, nicht nur in die
-            # Bedingungen der Dispatcher-Automation. Bisher fehlte sie hier,
-            # und die Absicherung hing allein daran, dass
-            # async_set_season_active die Bilanz auf 0 setzt - nur läuft die
-            # Berechnung während der Pause weiter, der Rollover bucht jeden
-            # Tag nach carry, und nach wenigen Tagen ist das Mindestdefizit
-            # wieder erreicht. Ab dann meldete die Integration bei
-            # abgeschalteter Saison eine Gieß-Freigabe, und ein
-            # automation.trigger ohne skip_condition hätte sie befolgt.
-            watering_allowed = (
-                self._season_active
-                and not rain_expected
-                and not frost_imminent
-                and min_interval_ok
-                and min_deficit_ok
-            )
-
-            # Auszubringende BRUTTO-Menge: Ein Teil erreicht die Wurzelzone
-            # nie (Windabdrift, Verdunstung, ungleiche Verteilung). Um ein
-            # Defizit von X mm tatsächlich zu decken, muss X / Wirkungsgrad
-            # ausgebracht werden.
-            efficiency = zone["irrigation_efficiency"]
-            gross_mm = (
-                max(deficit_for_watering, 0.0) / efficiency
-                if efficiency > 0
-                else max(deficit_for_watering, 0.0)
-            )
-
-            duration_min = 0.0
-            if watering_allowed and zone["drip_rate"] > 0:
-                duration_min = gross_mm / zone["drip_rate"]
-
-            watered_info = self._last_watered.get(idx, {})
-            zones_data[idx] = {
-                "name": zone["name"],
-                "etc": etc,
-                "deficit": round(deficit_for_watering, 2),
-                "gross_mm": round(gross_mm, 2),
-                "deficit_running": round(deficit_running, 2),
-                "today_contribution_mm": round(self._zone_today[idx], 2),
-                "duration_min": round(duration_min, 1),
-                "rain_skip": rain_expected,
-                "frost_skip": frost_imminent,
-                "min_interval_ok": min_interval_ok,
-                "days_since_watered": days_since_watered,
-                "min_deficit_ok": min_deficit_ok,
-                "watering_allowed": watering_allowed,
-                "last_watered_timestamp": watered_info.get("timestamp"),
-                "last_watered_amount_mm": watered_info.get("amount_mm"),
-            }
-
-        await self._persist()
-
-        result["season_et0_sum"] = round(
-            self._season_et0_carry + self._today_et0, 2
-        )
-        result["today_contribution_global"] = round(self._today_et0, 2)
-        result["current_day"] = self._current_day
         result["precipitation"] = round(precipitation, 2)
         result["precipitation_raw"] = round(precipitation_raw, 2)
         result["precipitation_source"] = precipitation_source
-        result["rain_expected"] = rain_expected
-        result["frost_imminent"] = frost_imminent
-        result["forecast_precip_mm"] = round(forecast_precip_tomorrow_mm, 1)
-        result["rain_skip_tomorrow"] = self._rain_skip_tomorrow
-        result["frost_skip_tomorrow"] = self._frost_skip_tomorrow
-        result["forecast_precip_today_mm"] = round(forecast_precip_today_mm, 1)
-        result["forecast_precip_tomorrow_mm"] = round(forecast_precip_tomorrow_mm, 1)
-        result["zones"] = zones_data
+        result["forecast_precip_mm"] = _mm(forecast_precip_tomorrow_mm)
+        result["forecast_precip_today_mm"] = _mm(forecast_precip_today_mm)
+        result["forecast_precip_tomorrow_mm"] = _mm(forecast_precip_tomorrow_mm)
+        result["zones"] = etc_by_zone
         result["fallback_used"] = sorted(self._fallback_used_this_run)
-        result["season_active"] = self._season_active
-        result["equipment_stored"] = self._equipment_stored
-        result["frost_warning_active"] = self._frost_warning_active
-        result["spring_ready_active"] = self._spring_ready_active
         result["frost_forecast_valid"] = frost_forecast_valid
         result["spring_window_active"] = in_spring
 
-        # --- Fallback-Streaks fortschreiben ---
-        # Quellen, die in diesem Lauf über den Cache liefen, hochzählen;
-        # alle anderen zurücksetzen. So fällt eine dauerhaft tote Quelle auf,
-        # ein einzelner Aussetzer aber nicht.
-        for entity_id in list(self._fallback_streaks):
-            if entity_id not in self._fallback_used_this_run:
-                del self._fallback_streaks[entity_id]
-        for entity_id in self._fallback_used_this_run:
-            self._fallback_streaks[entity_id] = (
-                self._fallback_streaks.get(entity_id, 0) + 1
-            )
-
         # --- Degradierte Messquellen fortschreiben ---
-        # Gleiches Prinzip wie oben: ein einzelner Aussetzer verschwindet
-        # beim nächsten erfolgreichen Lauf wieder, ein Dauerzustand wächst.
+        # Ein einzelner Aussetzer verschwindet beim nächsten Lauf mit
+        # Messwert wieder, ein Dauerzustand wächst - aber nur im Tageslauf.
         # Ist keine Messquelle konfiguriert, wird der Eintrag entfernt -
         # Prognosebetrieb ist dann der gewollte Normalfall.
-        if rain_sensor and rain_sensor_degraded:
+        if not (rain_sensor and rain_sensor_degraded):
+            self._source_degraded.pop("niederschlag", None)
+        elif self._is_daily_run:
             self._source_degraded["niederschlag"] = {
                 "count": self._source_degraded.get("niederschlag", {}).get(
                     "count", 0
@@ -1292,30 +1408,14 @@ class Et0Coordinator(DataUpdateCoordinator):
                 "entity_id": rain_sensor,
                 "ersatz": "die Wettervorhersage",
             }
-        else:
-            self._source_degraded.pop("niederschlag", None)
 
         self._last_success = dt_util.now().isoformat()
 
-        # --- Gesundheitsprüfung ---
-        self._health = evaluate_health(
-            now=dt_util.now(),
-            last_success=dt_util.parse_datetime(self._last_success),
-            current_day=self._current_day,
-            day_gap=self._last_day_gap,
-            et0=result.get("et0"),
-            calc_date=date.today(),
-            fallback_streaks=self._fallback_streaks,
-            season_active=self._season_active,
-            degraded_sources=self._source_degraded,
-        )
-        result["health_status"] = self._health["status"]
-        result["health_issues"] = self._health["issues"]
-        result["degraded_sources"] = sorted(self._source_degraded)
-        self._sync_repair_issues()
-
+        self._daily_run_error = None
         await self._persist()
-        return self._apply_zone_decisions(result)
+
+        self._evaluate_health(result)
+        return self._apply_balance(result)
 
     def _sync_repair_issues(self) -> None:
         """Spiegelt die Befunde in die HA-Reparaturen-Ansicht.
@@ -1391,6 +1491,7 @@ class Et0Coordinator(DataUpdateCoordinator):
                 "amount_mm": amount_mm,
             }
         await self._persist()
+        self._publish_balance()
         await self.async_request_refresh()
 
     async def async_set_season_active(self, active: bool) -> None:
@@ -1416,24 +1517,7 @@ class Et0Coordinator(DataUpdateCoordinator):
         # regelmäßig leer). Ohne das würde das Dashboard nach dem Abschalten
         # der Saison weiter "läuft" behaupten - genau die Art Aussage, die
         # das Vertrauen in die Anzeige kostet.
-        if self.data:
-            patched = dict(self.data)
-            patched["season_active"] = active
-            # async_set_equipment_stored setzt diese Flags und ruft dann
-            # hierher durch - deshalb alle vier aus dem Coordinator-Zustand
-            # übernehmen, nicht nur die Saison.
-            patched["equipment_stored"] = self._equipment_stored
-            patched["frost_warning_active"] = self._frost_warning_active
-            patched["spring_ready_active"] = self._spring_ready_active
-            zones = {}
-            for zone_id, zone_data in (patched.get("zones") or {}).items():
-                zone_patched = dict(zone_data)
-                if not active:
-                    zone_patched["watering_allowed"] = False
-                    zone_patched["duration_min"] = 0.0
-                zones[zone_id] = zone_patched
-            patched["zones"] = zones
-            self.async_set_updated_data(self._apply_zone_decisions(patched))
+        self._publish_balance()
         await self.async_request_refresh()
 
     async def async_set_equipment_stored(self, stored: bool) -> None:

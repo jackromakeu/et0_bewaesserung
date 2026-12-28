@@ -24,10 +24,8 @@ _SEVERITY_ORDER = {OK: 0, WARNUNG: 1, FEHLER: 2}
 # --- Schwellen ---
 # Ein Tageslauf darf ausbleiben (Retry, Neustart); erst danach ist es ein Fehler.
 MAX_HOURS_WITHOUT_CALC = 26
-# Wie viele Tage in Folge darf eine Quelle nur über den Fallback laufen?
-MAX_FALLBACK_STREAK = 3
 # Wie viele Läufe in Folge darf eine KONFIGURIERTE Messquelle komplett
-# ausfallen, bevor gemeldet wird? Anders als beim Fallback oben steht hier
+# ausfallen, bevor gemeldet wird? Gezählt werden nur Tagesläufe. Hier steht
 # kein zwischengespeicherter Messwert mehr zur Verfügung - es wird auf eine
 # fachlich schlechtere Ersatzquelle umgeschaltet (z.B. Prognose statt
 # Radarmessung). Zwei Läufe, damit eine einzelne DWD-Störung nicht meldet,
@@ -62,11 +60,19 @@ def evaluate_health(
     day_gap: int,
     et0: float | None,
     calc_date: date,
-    fallback_streaks: dict[str, int],
     season_active: bool,
     degraded_sources: dict[str, dict] | None = None,
+    daily_run: bool = True,
+    daily_run_error: str | None = None,
+    starting: bool = False,
 ) -> dict:
     """Bewertet den Systemzustand und liefert Status plus Befundliste.
+
+    daily_run: Ergebnis stammt aus dem Tageslauf. Nur dann ist der
+        PV-Tagesertrag vollständig und ein niedriges ET0 verdächtig.
+    daily_run_error: Ursache, falls der letzte Tageslauf endgültig scheiterte.
+    starting: HA fährt noch hoch, eine Berechnung folgt gleich - ihr Fehlen
+        ist dann kein Befund.
 
     Rückgabe:
         {"status": ok|warnung|fehler, "issues": [{code, severity, message}, ...]}
@@ -74,7 +80,9 @@ def evaluate_health(
     issues: list[dict] = []
 
     # --- 1. Ausbleibende Berechnung ---
-    if last_success is None:
+    if starting:
+        pass
+    elif last_success is None:
         issues.append(
             {
                 "code": "no_calculation_yet",
@@ -96,6 +104,21 @@ def evaluate_health(
                     ),
                 }
             )
+
+    # Bei pausierter Saison folgenlos und im Winter wegen fehlendem
+    # PV-Ertrag häufig - deshalb dann kein Befund.
+    if daily_run_error and season_active:
+        issues.append(
+            {
+                "code": "daily_run_failed",
+                "severity": FEHLER,
+                "message": (
+                    f"Der letzte Tageslauf ist nach allen Versuchen "
+                    f"fehlgeschlagen, die Verdunstung dieses Tages kann in "
+                    f"der Bilanz fehlen. Ursache: {daily_run_error}"
+                ),
+            }
+        )
 
     # --- 2. Lücke in der Buchungskette ---
     # day_gap = übersprungene Tage beim letzten Rollover. 1 = normal.
@@ -126,7 +149,7 @@ def evaluate_health(
             )
         else:
             min_plausible = _et0_min_plausible(calc_date)
-            if min_plausible > 0 and et0 < min_plausible:
+            if daily_run and min_plausible > 0 and et0 < min_plausible:
                 issues.append(
                     {
                         "code": "et0_implausible_low",
@@ -141,22 +164,7 @@ def evaluate_health(
                     }
                 )
 
-    # --- 4. Dauerhafter Fallback-Betrieb ---
-    for entity_id, streak in sorted(fallback_streaks.items()):
-        if streak >= MAX_FALLBACK_STREAK:
-            issues.append(
-                {
-                    "code": "persistent_fallback",
-                    "severity": FEHLER,
-                    "message": (
-                        f"{entity_id} liefert seit {streak} Läufen keine eigenen "
-                        f"Werte mehr - es wird durchgehend der zwischengespeicherte "
-                        f"Wert verwendet."
-                    ),
-                }
-            )
-
-    # --- 5. Konfigurierte Messquelle dauerhaft nicht nutzbar ---
+    # --- 4. Konfigurierte Messquelle dauerhaft nicht nutzbar ---
     # Greift NUR, wenn der Nutzer eine Messquelle hinterlegt hat und diese
     # nicht liefert. Ist gar keine konfiguriert, ist die Ersatzquelle der
     # vorgesehene Normalbetrieb und darf nicht gemeldet werden - deshalb

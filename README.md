@@ -35,7 +35,7 @@ Zentral für das Verständnis – seit v1.4.0:
 |---|---|
 | **carry** | Defizit **abgeschlossener** Tage, abzüglich Bewässerung, gedeckelt auf die Feldkapazität. Basis für die Gieß-Entscheidung. Sichtbar als `Bewässerungsdefizit <Zone>`. |
 | **today** | ETc − angerechneter Niederschlag des **laufenden** Tages. Wird bei jeder Berechnung **überschrieben**, nie addiert. |
-| **Rollover** | Um 00:00:30 wandert `today` nach `carry`. Zusätzlich wird bei jeder Berechnung geprüft, ob ein Tageswechsel verpasst wurde (HA-Neustart o.ä.) und ggf. nachgeholt. |
+| **Rollover** | Um 00:00:30 wandert `today` nach `carry`. Zusätzlich wird beim Start und bei jeder Berechnung geprüft, ob ein Tageswechsel verpasst wurde (HA-Neustart o.ä.) und ggf. nachgeholt. |
 
 Weil `today` überschrieben statt addiert wird, ist die Berechnung **idempotent**: Sie kann beliebig oft am selben Tag laufen (auch manuell über die Button-Entität), ohne die Bilanz zu verfälschen. Eine „Tages-Sperre" wie in frühen Versionen ist dadurch überflüssig.
 
@@ -310,7 +310,8 @@ Die eigentliche Erinnerungs-Benachrichtigung ist **nicht** Teil der Integration,
 - **Retry:** Schlägt der geplante Tageslauf fehl, bis zu 3 Versuche im 10-Minuten-Abstand. Jeder erfolgreiche Lauf wird mit ET0-Wert und Niederschlagsquelle geloggt (Info-Level).
 - **Fallback:** Ist eine Quelle kurzzeitig `unavailable`, wird der letzte bekannte Wert verwendet (max. 26 h alt). Für echte Mitternachts-Zähler (PV-Ertrag) gilt eine Ausnahme: kein Fallback über Mitternacht hinweg, da der Zähler dort auf 0 zurückspringt. Rollierende Sensoren (z. B. der DWD-Regensensor) sind davon **nicht** betroffen.
 - **Rollover-Nachholung:** Ein verpasster Tageswechsel wird beim nächsten Lauf automatisch nachgeholt.
-- **Automatische Gesundheitsprüfung** (`Systemzustand`, seit v1.8.0): erkennt ausbleibende Berechnungen (>26 h), Buchungslücken, physikalisch unplausible ET0-Werte (jahreszeitabhängige Grenzen) und dauerhaften Fallback-Betrieb einzelner Quellen. Bewusst konservativ – meldet nur eindeutig Fehlerhaftes, keine bloß ungewöhnlichen Werte. Erscheint zusätzlich unter Einstellungen → Reparaturen und verschwindet automatisch, sobald behoben.
+- **Start ohne Fehlalarm** (seit v2.2.2): Nach einem HA-Neustart gilt zunächst der gespeicherte Stand. Gerechnet wird, sobald HA läuft und alle Quellen liefern, spätestens nach 5 Minuten mit den verfügbaren Werten; kommt eine Quelle später, wird einmal nachgerechnet. Nach dem gespeicherten Stand darf gegossen werden, solange die letzte erfolgreiche Berechnung höchstens 26 h alt ist und von heute oder gestern stammt.
+- **Automatische Gesundheitsprüfung** (`Systemzustand`, seit v1.8.0): erkennt ausbleibende Berechnungen (>26 h), Buchungslücken, physikalisch unplausible ET0-Werte (jahreszeitabhängige Grenzen) endgültig gescheiterte Tagesläufe (nur bei aktiver Saison) und eine dauerhaft ausgefallene Regenmessung. Ausfälle zählen nur im Tageslauf, nicht bei Neustarts. Bewusst konservativ – meldet nur eindeutig Fehlerhaftes, keine bloß ungewöhnlichen Werte. Erscheint zusätzlich unter Einstellungen → Reparaturen und verschwindet automatisch, sobald behoben.
 - **Diagnose-Attribute:** `fallback_werte_verwendet`, `laufender_tag`, `heutiger_beitrag_mm`, `neigungskorrektur_faktor`, `regen_prognose_heute_mm`/`_morgen_mm` und mehr an den jeweiligen Sensoren.
 
 ## Genauigkeit und Grenzen
